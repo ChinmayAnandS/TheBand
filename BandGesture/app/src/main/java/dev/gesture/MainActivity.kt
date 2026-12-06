@@ -25,12 +25,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.concurrent.TimeUnit
 import java.time.Instant
 import java.util.Date
 import java.util.Locale
@@ -40,25 +45,34 @@ class MainActivity : ComponentActivity() {
     private lateinit var phoneMotion: PhoneMotion
     private lateinit var panel: LinearLayout
     private lateinit var devices: LinearLayout
-    private lateinit var token: EditText
+    private lateinit var sensorBioCredential: EditText
+    private lateinit var sensorBioCredentialType: Spinner
+    private lateinit var sensorBioSdkKeyId: EditText
+    private lateinit var sensorBioUserId: EditText
+    private lateinit var homeAssistantUrl: EditText
     private lateinit var homeAssistantToken: EditText
     private lateinit var status: TextView
     private lateinit var liveSummary: TextView
     private lateinit var activityLog: TextView
     private lateinit var pairStatus: TextView
     private lateinit var gestureLog: TextView
+    private val sensorBioHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .build()
     private var spotCheck: Job? = null
     private var autoSync: Job? = null
     private var monitorCycle = 0
     private val recent = ArrayDeque<String>()
     private val traceLines = ArrayDeque<String>()
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private var monitor: Bridge? = null
     private var busy = false
     private var signedIn = false
+    private var collectSyncedPages = false
     private var offlineModeState: String = "unknown (tap Check wristband status)"
     private var lastSyncSummary: String = "none yet"
     private var lastPacketsSummary: String = "none yet"
+    private val gestureProcessor = WristGestureProcessor()
     private var needsPermissionAction: (() -> Unit)? = null
     private val homeAssistantToggleLock = Mutex()
     private val phoneFlipActionGate = PhoneFlipActionGate(PHONE_FLIP_COOLDOWN_MS)
@@ -83,20 +97,67 @@ class MainActivity : ComponentActivity() {
         parent.addView(Button(this).apply { text = label; setOnClickListener { action() } })
     }
 
-    private fun bridgeOrNull(): Bridge? {
-        val secret = token.text.toString().trim()
-        if (secret.isBlank()) { token.error = "Enter the bridge token from your computer"; return null }
-        return Bridge(secret)
+    private suspend fun mintSensorBioSdkToken(): JSONObject {
+        val credential = sensorBioCredential.text.toString().trim()
+        if (credential.isBlank()) {
+            sensorBioCredential.error = "Enter your Sensor Bio API or SDK key"
+            throw IllegalStateException("Enter your Sensor Bio API or SDK key.")
+        }
+        val userId = sensorBioUserId.text.toString().trim()
+        if (userId.isBlank()) {
+            sensorBioUserId.error = "Enter a stable wearer ID"
+            throw IllegalStateException("Enter a stable wearer ID.")
+        }
+        val useSdkKey = sensorBioCredentialType.selectedItemPosition == SDK_KEY_OPTION
+        val payload = JSONObject()
+        if (!useSdkKey) {
+            val sdkKeyId = sensorBioSdkKeyId.text.toString().trim()
+            if (sdkKeyId.isNotBlank()) payload.put("sdk_key_id", sdkKeyId)
+        }
+        val scheme = if (useSdkKey) "SDKKey" else "APIKey"
+        getPreferences(MODE_PRIVATE).edit().putString(PREF_USER_ID, userId).apply()
+
+        val request = Request.Builder()
+            .url(SENSORBIO_TOKEN_URL)
+            .header("Authorization", "$scheme $credential")
+            .header("Accept", "application/json")
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        val response = withContext(Dispatchers.IO) {
+            sensorBioHttpClient.newCall(request).execute().use { result ->
+                val responseBody = result.body?.string().orEmpty()
+                if (!result.isSuccessful) {
+                    val protocol = if (result.protocol == Protocol.HTTP_2) "HTTP/2" else result.protocol.toString()
+                    val detail = responseBody.take(300).replace(Regex("\\s+"), " ").trim()
+                    throw IOException(
+                        "Sensor Bio token exchange returned HTTP ${result.code} over $protocol" +
+                            if (detail.isBlank()) "." else ": $detail"
+                    )
+                }
+                JSONObject(responseBody)
+            }
+        }
+        return JSONObject()
+            .put("organization_id", response.getString("organization_id"))
+            .put("sdk_token", response.getString("sdk_token"))
+            .put("user_id", userId)
     }
 
     private suspend fun homeAssistantRequest(path: String, method: String, body: JSONObject? = null): String {
+        val baseUrl = try {
+            HomeAssistantEndpoint.normalize(homeAssistantUrl.text.toString())
+        } catch (e: IllegalArgumentException) {
+            homeAssistantUrl.error = e.message
+            throw e
+        }
         val accessToken = homeAssistantToken.text.toString().trim()
         if (accessToken.isBlank()) {
             throw IllegalStateException("Enter a Home Assistant long-lived access token.")
         }
+        getPreferences(MODE_PRIVATE).edit().putString(PREF_HOME_ASSISTANT_URL, baseUrl).apply()
 
         return withContext(Dispatchers.IO) {
-            val connection = URL("$HOME_ASSISTANT_URL$path").openConnection() as HttpURLConnection
+            val connection = URL("$baseUrl$path").openConnection() as HttpURLConnection
             try {
                 connection.requestMethod = method
                 connection.connectTimeout = 10_000
@@ -218,18 +279,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun noteEvents(events: JSONArray) {
-        for (i in 0 until events.length()) {
-            val e = events.getJSONObject(i)
-            recent.addFirst("${e.optString("event")} ${e.optString("direction")}".trim())
+    private fun noteEvents(events: List<BandGestureEvent>) {
+        for (event in events) {
+            recent.addFirst("${event.event} ${event.direction.orEmpty()}".trim())
         }
         while (recent.size > 6) recent.removeLast()
         if (recent.isNotEmpty()) gestureLog.text = "Recent gestures: " + recent.joinToString("  ·  ")
     }
 
-    /** Posts synthetic rows (20 ms apart) that end "now", so the computer treats the gesture as fresh.
-     *  Each segment is [sampleCount, x, y, z] in m/s². */
-    private suspend fun postDemo(bridge: Bridge, label: String, segments: List<DoubleArray>) {
+    /** Each segment is [sampleCount, x, y, z] in m/s². */
+    private suspend fun postDemo(label: String, segments: List<DoubleArray>) {
         val total = segments.sumOf { it[0].toInt() }
         val start = System.currentTimeMillis() - total * 20L
         val rows = StringBuilder()
@@ -241,21 +300,20 @@ class MainActivity : ComponentActivity() {
                 i++
             }
         }
-        val imu = JSONObject().put("header", "ts(ns),x,y,z").put("rows", rows.toString())
-        val result = bridge.post("pages", JSONObject().put("serial", "demo-" + UUID.randomUUID())
-            .put("end", true).put("streams", JSONObject().put("imu", imu)))
-        val events = result.getJSONArray("events")
-        noteEvents(events)
-        status.text = "$label: ${events.length()} gesture(s) received"
+        val result = WristGestureProcessor().processPage(
+            serial = "demo-${UUID.randomUUID()}",
+            end = true,
+            streams = mapOf("imu" to ImuStream("ts(ns),x,y,z", rows.toString())),
+        )
+        noteEvents(result.events)
+        status.text = "$label: ${result.events.size} gesture(s) detected locally"
     }
 
-    private fun runAction(task: suspend (Bridge) -> Unit) {
+    private fun runAction(task: suspend () -> Unit) {
         if (busy) return
-        val secret = token.text.toString().trim()
-        if (secret.isBlank()) { token.error = "Enter the bridge token from your computer"; return }
         busy = true
         lifecycleScope.launch {
-            try { task(Bridge(secret)) }
+            try { task() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 val msg = e.localizedMessage ?: "Request failed"
@@ -287,13 +345,44 @@ class MainActivity : ComponentActivity() {
         }
         setContentView(ScrollView(this).apply { addView(panel) })
         panel.addView(TextView(this).apply { text = "Band Gesture"; textSize = 28f })
-        token = EditText(this).apply {
-            hint = "Bridge token"
+        panel.addView(TextView(this).apply {
+            text = "Sensor Bio sign-in runs directly on this phone. Enter a key; it is not saved."
+        })
+        sensorBioCredentialType = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                arrayOf("Organization API key", "SDK key"),
+            ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        }
+        panel.addView(sensorBioCredentialType)
+        sensorBioCredential = EditText(this).apply {
+            hint = "Sensor Bio API key or SDK key"
             setSingleLine()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             isSaveEnabled = false
         }
-        panel.addView(token)
+        panel.addView(sensorBioCredential)
+        sensorBioSdkKeyId = EditText(this).apply {
+            hint = "SDK key ID (optional for organization API key)"
+            setSingleLine()
+            isSaveEnabled = false
+        }
+        panel.addView(sensorBioSdkKeyId)
+        sensorBioUserId = EditText(this).apply {
+            hint = "Stable Sensor Bio wearer ID"
+            setSingleLine()
+            setText(getPreferences(MODE_PRIVATE).getString(PREF_USER_ID, ""))
+        }
+        panel.addView(sensorBioUserId)
+        homeAssistantUrl = EditText(this).apply {
+            hint = "Home Assistant URL (e.g. http://192.168.1.50:8123)"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(getPreferences(MODE_PRIVATE).getString(PREF_HOME_ASSISTANT_URL, ""))
+            isSaveEnabled = false
+        }
+        panel.addView(homeAssistantUrl)
         homeAssistantToken = EditText(this).apply {
             hint = "Home Assistant long-lived access token"
             setSingleLine()
@@ -312,18 +401,18 @@ class MainActivity : ComponentActivity() {
         button("Stop phone sensor detection") { phoneMotion.stop() }
         panel.addView(phoneReadout)
         val g = 9.80665
-        button("Test 90° tilt · synthetic samples") { runAction { bridge ->
-            postDemo(bridge, "Tilt demo", listOf(doubleArrayOf(65.0, 0.0, 0.0, g), doubleArrayOf(55.0, g, 0.0, 0.0)))
+        button("Test 90° tilt · synthetic samples") { runAction {
+            postDemo("Tilt demo", listOf(doubleArrayOf(65.0, 0.0, 0.0, g), doubleArrayOf(55.0, g, 0.0, 0.0)))
         } }
-        button("Test flick · synthetic samples") { runAction { bridge ->
-            postDemo(bridge, "Flick demo", listOf(doubleArrayOf(50.0, 0.0, 0.0, g), doubleArrayOf(3.0, 1.5 * g, 0.0, g),
+        button("Test flick · synthetic samples") { runAction {
+            postDemo("Flick demo", listOf(doubleArrayOf(50.0, 0.0, 0.0, g), doubleArrayOf(3.0, 1.5 * g, 0.0, g),
                 doubleArrayOf(3.0, -g, 0.0, g), doubleArrayOf(50.0, 0.0, 0.0, g)))
         } }
         gestureLog = TextView(this).also { panel.addView(it) }
-        button("Sign in with Sensor Bio") { withBluetooth { runAction { bridge ->
+        button("Sign in with Sensor Bio") { runAction {
             status.text = "Signing in…"
-            trace("Signing in via bridge /sdk/token…")
-            val auth = bridge.post("sdk/token", JSONObject())
+            trace("Requesting short-lived Sensor Bio SDK credentials directly from Sensor Bio…")
+            val auth = mintSensorBioSdkToken()
             SensorBioSDK.sdkCredentials = SB_SDKCredentials(organizationId = auth.getString("organization_id"),
                                                            sdkToken = auth.getString("sdk_token"))
             val result = SensorBioSDK.registerUser(userId = auth.getString("user_id"))
@@ -332,11 +421,12 @@ class MainActivity : ComponentActivity() {
                 status.text = "Sign-in failed: ${result.code}"
                 trace("Sign-in failed: ${result.code}")
             } else {
+                sensorBioCredential.text.clear()
                 offlineModeState = probeOfflineMode()
                 status.text = "Signed in · Offline mode: $offlineModeState"
                 trace("Signed in · org=${SensorBioSDK.organization.value?.orgName ?: auth.getString("organization_id")} · offlineMode=$offlineModeState")
             }
-        } } }
+        } }
         button("Connect band") { withBluetooth {
             if (signedIn) SensorBioSDK.beginPairing() else status.text = "Sign in first."
         } }
@@ -440,24 +530,22 @@ class MainActivity : ComponentActivity() {
         } }
         button("Sync and analyze band data") { withBluetooth {
             if (!signedIn) status.text = "Sign in first."
-            else runAction { bridge ->
+            else runAction {
                 status.text = "Syncing wristband…"
-                monitor = bridge
+                collectSyncedPages = true
                 trace("Sync & analyze: checking offline mode & calling syncDeviceData(force=true)…")
                 offlineModeState = probeOfflineMode()
                 val triggered = SensorBioSDK.syncDeviceData(force = true)
                 trace("Sync & analyze: syncDeviceData(force=true) returned $triggered (BLE syncing=${SensorBioSDK.deviceSyncing.value})")
-                collectPages(bridge, source = "Sync & analyze")
+                collectPages(source = "Sync & analyze")
             }
         } }
         button("Live monitor · auto-sync every ${SYNC_INTERVAL_MS / 1000} s") { withBluetooth {
-            val bridge = bridgeOrNull()
             when {
-                bridge == null -> Unit
                 !signedIn -> status.text = "Sign in first."
                 autoSync?.isActive == true -> Unit
                 else -> {
-                    monitor = bridge
+                    collectSyncedPages = true
                     monitorCycle = 0
                     status.text = "Live monitoring: auto-syncing band every ${SYNC_INTERVAL_MS / 1000} s (batch BLE sync, no live IMU stream in SDK). Keep screen open."
                     trace("Live monitor STARTED (every ${SYNC_INTERVAL_MS / 1000}s). Note: SensorBioSDK 7.0.0 has no live IMU stream; each tick runs syncDeviceData(force=true) -> syncCompleted -> getDevicePackets().")
@@ -487,7 +575,7 @@ class MainActivity : ComponentActivity() {
         button("Stop monitoring syncs") {
             autoSync?.cancel()
             autoSync = null
-            monitor = null
+            collectSyncedPages = false
             status.text = "Monitoring stopped"
             trace("Live monitor STOPPED after $monitorCycle cycle(s).")
         }
@@ -580,8 +668,8 @@ class MainActivity : ComponentActivity() {
                 lastSyncSummary = if (result == null) "null"
                 else "ack=${result.acknowledge}, logCount=${result.logCount}, dur=${String.format(Locale.US, "%.2f", result.syncDuration)}s"
                 trace("syncCompleted fired: $lastSyncSummary")
-                val bridge = monitor ?: return@collect
-                try { collectPages(bridge, source = "syncCompleted") }
+                if (!collectSyncedPages) return@collect
+                try { collectPages(source = "syncCompleted") }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     val msg = e.localizedMessage ?: "Sync delivery failed"
@@ -614,7 +702,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             SensorBioSDK.reauthenticationRequired.collect {
                 signedIn = false
-                monitor = null
+                collectSyncedPages = false
                 autoSync?.cancel()
                 autoSync = null
                 status.text = "Session expired. Sign in again."
@@ -625,14 +713,17 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val SYNC_INTERVAL_MS = 5000L
-        const val HOME_ASSISTANT_URL = "http://homeassistant.local"
         const val LIGHT_ENTITY = "light.living_room_living_room_2"
         const val PHONE_FLIP_COOLDOWN_MS = 3000L
+        const val SENSORBIO_TOKEN_URL = "https://api.sensorbio.com/sdk/v1/token"
+        const val SDK_KEY_OPTION = 1
+        const val PREF_USER_ID = "sensorbio_user_id"
+        const val PREF_HOME_ASSISTANT_URL = "home_assistant_url"
     }
 
     private val deliveryLock = Mutex()
-    private suspend fun collectPages(bridge: Bridge, source: String): Unit = deliveryLock.withLock {
-        trace("$source -> calling SensorBioSDK.getDevicePackets()…")
+    private suspend fun collectPages(source: String): Unit = deliveryLock.withLock {
+        trace("$source -> processing SensorBioSDK.getDevicePackets() locally…")
         var samples = 0
         var gestures = 0
         var info = ""
@@ -641,19 +732,16 @@ class MainActivity : ComponentActivity() {
             pageIndex++
             val streamNames = page.csv.keys.joinToString(",") { it.streamName }
             trace("$source -> page #$pageIndex serial=${page.serialNumber} end=${page.isEndOfStream} streams=[$streamNames]")
-            val streams = JSONObject()
+            val imuStreams = mutableMapOf<String, ImuStream>()
             for ((stream, rows) in page.csv) {
-                streams.put(stream.streamName, JSONObject().put("header", stream.csvHeader).put("rows", rows))
+                imuStreams[stream.streamName] = ImuStream(stream.csvHeader, rows)
             }
-            val result = bridge.post("pages", JSONObject().put("serial", page.serialNumber)
-                .put("end", page.isEndOfStream).put("streams", streams))
-            val pageSamples = result.getInt("samples")
-            val events = result.getJSONArray("events")
-            samples += pageSamples
-            gestures += events.length()
-            noteEvents(events)
-            info = result.optString("info")
-            trace("$source -> bridge page #$pageIndex: $pageSamples imu samples, ${events.length()} gesture(s) ($info)")
+            val result = gestureProcessor.processPage(page.serialNumber, page.isEndOfStream, imuStreams)
+            samples += result.samples
+            gestures += result.events.size
+            noteEvents(result.events)
+            info = result.info
+            trace("$source -> local page #$pageIndex: ${result.samples} imu samples, ${result.events.size} gesture(s) ($info)")
         }
         val note = when {
             pages == 0 -> if (offlineModeState.startsWith("OFF")) {
@@ -665,7 +753,7 @@ class MainActivity : ComponentActivity() {
             else -> ""
         }
         lastPacketsSummary = "$pages page(s), $samples wrist samples, $gestures gesture(s)"
-        trace("$source -> getDevicePackets() finished: $lastPacketsSummary")
+        trace("$source -> local getDevicePackets() finished: $lastPacketsSummary")
         if (note.isNotEmpty()) trace("Why 0 samples: $note")
         status.text = "$source: $lastPacketsSummary.\n$note" +
             if (info.isNotEmpty()) "\nLast page · $info" else ""
