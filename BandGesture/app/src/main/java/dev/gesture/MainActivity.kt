@@ -17,14 +17,19 @@ import com.sensorbio.sensorbiosdk.SensorBioSDK
 import com.sensorbio.sensorbiosdk.datatypes.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.util.Date
@@ -36,6 +41,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var panel: LinearLayout
     private lateinit var devices: LinearLayout
     private lateinit var token: EditText
+    private lateinit var homeAssistantToken: EditText
     private lateinit var status: TextView
     private lateinit var liveSummary: TextView
     private lateinit var activityLog: TextView
@@ -54,6 +60,8 @@ class MainActivity : ComponentActivity() {
     private var lastSyncSummary: String = "none yet"
     private var lastPacketsSummary: String = "none yet"
     private var needsPermissionAction: (() -> Unit)? = null
+    private val homeAssistantToggleLock = Mutex()
+    private val phoneFlipActionGate = PhoneFlipActionGate(PHONE_FLIP_COOLDOWN_MS)
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         val action = needsPermissionAction
         needsPermissionAction = null
@@ -79,6 +87,101 @@ class MainActivity : ComponentActivity() {
         val secret = token.text.toString().trim()
         if (secret.isBlank()) { token.error = "Enter the bridge token from your computer"; return null }
         return Bridge(secret)
+    }
+
+    private suspend fun homeAssistantRequest(path: String, method: String, body: JSONObject? = null): String {
+        val accessToken = homeAssistantToken.text.toString().trim()
+        if (accessToken.isBlank()) {
+            throw IllegalStateException("Enter a Home Assistant long-lived access token.")
+        }
+
+        return withContext(Dispatchers.IO) {
+            val connection = URL("$HOME_ASSISTANT_URL$path").openConnection() as HttpURLConnection
+            try {
+                connection.requestMethod = method
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 10_000
+                connection.setRequestProperty("Authorization", "Bearer $accessToken")
+                connection.setRequestProperty("Content-Type", "application/json")
+                if (body != null) {
+                    connection.doOutput = true
+                    connection.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                        writer.write(body.toString())
+                    }
+                }
+
+                val responseCode = connection.responseCode
+                val responseBody = (if (responseCode in 200..299) {
+                    connection.inputStream
+                } else {
+                    connection.errorStream
+                })?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (responseCode !in 200..299) {
+                    throw IOException(
+                        "Home Assistant returned HTTP $responseCode" +
+                            if (responseBody.isBlank()) "" else ": ${responseBody.take(500)}"
+                    )
+                }
+                responseBody
+            } finally {
+                connection.disconnect()
+            }
+        }
+    }
+
+    private suspend fun homeAssistantLightIsOn(): Boolean {
+        val response = homeAssistantRequest("/api/states/$LIGHT_ENTITY", "GET")
+        return when (JSONObject(response).getString("state")) {
+            "on" -> true
+            "off" -> false
+            else -> throw IOException("Home Assistant returned an unexpected light state.")
+        }
+    }
+
+    private suspend fun setHomeAssistantLight(turnOn: Boolean) {
+        val service = if (turnOn) "turn_on" else "turn_off"
+        homeAssistantRequest(
+            "/api/services/light/$service",
+            "POST",
+            JSONObject().put("entity_id", LIGHT_ENTITY),
+        )
+    }
+
+    private suspend fun turnOnHomeAssistantLight() {
+        homeAssistantToggleLock.withLock {
+            setHomeAssistantLight(turnOn = true)
+        }
+    }
+
+    private fun toggleHomeAssistantLightFromPhoneFlip() {
+        if (!phoneFlipActionGate.tryStart(android.os.SystemClock.elapsedRealtime())) {
+            trace("Phone flip ignored · previous light action is running or cooling down")
+            return
+        }
+        Toast.makeText(this, "Phone flip detected · checking the light", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            try {
+                homeAssistantToggleLock.withLock {
+                    val turnOn = !homeAssistantLightIsOn()
+                    val action = if (turnOn) "ON" else "OFF"
+                    status.text = "Switching lights $action from phone flip…"
+                    Toast.makeText(this@MainActivity, "Switching lights $action", Toast.LENGTH_SHORT).show()
+                    trace("Phone flip detected · switching lights $action")
+                    setHomeAssistantLight(turnOn)
+                    status.text = "Lights turned $action from phone flip."
+                    trace("Phone flip · lights turned $action")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val error = e.localizedMessage ?: e.javaClass.simpleName
+                status.text = "Phone flip · Home Assistant failed: $error"
+                Toast.makeText(this@MainActivity, "Could not switch the lights", Toast.LENGTH_SHORT).show()
+                trace("Phone flip · Home Assistant failed: $error")
+            } finally {
+                phoneFlipActionGate.finish(android.os.SystemClock.elapsedRealtime())
+            }
+        }
     }
 
     private fun trace(message: String) {
@@ -191,11 +294,22 @@ class MainActivity : ComponentActivity() {
             isSaveEnabled = false
         }
         panel.addView(token)
+        homeAssistantToken = EditText(this).apply {
+            hint = "Home Assistant long-lived access token"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSaveEnabled = false
+        }
+        panel.addView(homeAssistantToken)
         status = TextView(this).also { panel.addView(it) }
         val phoneReadout = TextView(this)
-        phoneMotion = PhoneMotion(getSystemService(SENSOR_SERVICE) as android.hardware.SensorManager) { phoneReadout.text = it }
-        button("Start live phone tilt test") { phoneMotion.start() }
-        button("Stop phone tilt test") { phoneMotion.stop() }
+        phoneMotion = PhoneMotion(
+            getSystemService(SENSOR_SERVICE) as android.hardware.SensorManager,
+            display = { phoneReadout.text = it },
+            onFlip = ::toggleHomeAssistantLightFromPhoneFlip,
+        )
+        button("Start phone tilt and flip detection") { phoneMotion.start() }
+        button("Stop phone sensor detection") { phoneMotion.stop() }
         panel.addView(phoneReadout)
         val g = 9.80665
         button("Test 90° tilt · synthetic samples") { runAction { bridge ->
@@ -251,9 +365,20 @@ class MainActivity : ComponentActivity() {
                             if (elapsed > 10000) {
                                 if (!lightsOffLogged) {
                                     lightsOffLogged = true
-                                    val msg = "Turning of the lights in the room"
+                                    val msg = "Switching the lights ON"
                                     optical.text = msg
                                     trace(msg)
+                                    try {
+                                        turnOnHomeAssistantLight()
+                                        optical.text = "No optical data for 10 seconds · Home Assistant light turned ON"
+                                        trace("No optical data for 10 seconds · Home Assistant light turned ON")
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        val error = e.localizedMessage ?: e.javaClass.simpleName
+                                        optical.text = "No optical data for 10 seconds · Home Assistant failed: $error"
+                                        trace("Home Assistant light-on failed: $error")
+                                    }
                                 }
                             } else if (elapsed > 2000) {
                                 if (!noDataLogged && !lightsOffLogged) {
@@ -498,7 +623,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private companion object { const val SYNC_INTERVAL_MS = 5000L }
+    private companion object {
+        const val SYNC_INTERVAL_MS = 5000L
+        const val HOME_ASSISTANT_URL = "http://homeassistant.local"
+        const val LIGHT_ENTITY = "light.living_room_living_room_2"
+        const val PHONE_FLIP_COOLDOWN_MS = 3000L
+    }
 
     private val deliveryLock = Mutex()
     private suspend fun collectPages(bridge: Bridge, source: String): Unit = deliveryLock.withLock {

@@ -38,9 +38,13 @@ $env:SENSORBIO_API_KEY = Read-Host "Organization API key" -MaskInput
 
 ## Test live on the phone
 
-Start live phone tilt test reads the Samsung accelerometer locally. Hold the phone still for one second, then tip it from flat to upright and hold for half a second. Return to the starting pose to rearm. The screen shows three axes in m/s², relative tilt, and the gesture count. Stopping and starting resets the baseline.
+Tap **Start phone tilt and flip detection** to read the phone accelerometer. For a light gesture, leave the phone flat with its screen up until the readout says `Face: up`, then flip it screen-down and hold it steady for about 350 ms. Each stable face-up/face-down change checks the current Home Assistant state and turns the light the other way; a toast shows whether it is switching ON or OFF. Repeated flips are ignored while a request is running and for 3 seconds after it finishes. Enter a Home Assistant token in the app first. Detection runs only while enabled and the app is in the foreground. The phone readout also shows the accelerometer axes, relative tilt, and flip count.
+
+The face-up/down Z-axis approach follows the Apache-2.0-licensed [Sensey FlipTrigger](https://github.com/nisrulz/sensey/blob/develop/sensey/src/main/kotlin/com/github/nisrulz/sensey/gesture/flip/FlipTrigger.kt); this app uses its own detector with a stability delay to reduce accidental triggers.
 
 With the band paired and ready, Record 60 s · live band optical signal starts a real SDK biometric spot check and displays incoming optical samples from the band (value, wavelength, sample timestamp). Normal completion finalizes the spot check. Cancel optical recording aborts it. Optical amplitude cannot measure a wrist angle. Check wristband status displays the connection, configuration, raw logging flag and last completed sync.
+
+During an active optical recording, if no optical samples arrive for 10 seconds, the app sends Home Assistant a `light.turn_on` request for `light.living_room_living_room_2` at `http://homeassistant.local`. Enter a Home Assistant long-lived access token in the app's token field; it is not stored in the source code. This absence-of-data signal is only an assumption that the band is not being worn, and is not a reliable wear detector. The local HTTP connection is not encrypted, so use HTTPS if your Home Assistant setup supports it. Revoke any access token accidentally shared or exposed.
 
 ## Install the app
 
